@@ -24,10 +24,13 @@ struct {
     char *pixels_masked;
     char *mask;
     char *bias_image;
-    char *ref_img_norm;
     char *S2M;
     char *flux;
-    char *slopes_3;
+    char *slopes_3;   // NOTE: kept the shm name for compatibility with
+                       // downstream consumers, but this now holds
+                       // flux-normalized raw intensities, not
+                       // reference-subtracted slopes. Rename across the
+                       // stack later if you want the naming to match.
 } shm_path;
 
 struct {
@@ -102,8 +105,9 @@ int load_shm_path() {
     if (calibration) {
         toml_rtos(toml_raw_in(calibration, "mask"),         &shm_path.mask);  
         toml_rtos(toml_raw_in(calibration, "bias_image"),   &shm_path.bias_image);
-        toml_rtos(toml_raw_in(calibration, "ref_img_norm"), &shm_path.ref_img_norm);
         toml_rtos(toml_raw_in(calibration, "S2M"),          &shm_path.S2M);
+        // ref_img_norm intentionally no longer loaded -- we feed raw
+        // (flux-normalized) intensities to S2M, no reference subtraction.
     }
     toml_free(root);
     return 0;
@@ -128,7 +132,6 @@ void free_shm_path() {
     free(shm_path.pixels);
     free(shm_path.mask);
     free(shm_path.bias_image);
-    free(shm_path.ref_img_norm);
     free(shm_path.S2M);
     free(shm_path.pixels_masked);
     free(shm_path.flux);
@@ -144,7 +147,6 @@ int real_time_loop(){
   IMAGE *modes_shm = (IMAGE*) malloc(sizeof(IMAGE));
   IMAGE *mask_shm = (IMAGE*) malloc(sizeof(IMAGE));
   IMAGE *bias_image_shm = (IMAGE*) malloc(sizeof(IMAGE));
-  IMAGE *ref_img_norm_shm = (IMAGE*) malloc(sizeof(IMAGE));
   IMAGE *S2M_shm = (IMAGE*) malloc(sizeof(IMAGE));
   IMAGE *slopes_3_shm = (IMAGE*) malloc(sizeof(IMAGE));
   daoShmShm2Img(shm_path.modes, modes_shm);
@@ -153,7 +155,6 @@ int real_time_loop(){
   daoShmShm2Img(shm_path.flux, flux_shm);
   daoShmShm2Img(shm_path.mask, mask_shm);
   daoShmShm2Img(shm_path.bias_image, bias_image_shm);
-  daoShmShm2Img(shm_path.ref_img_norm, ref_img_norm_shm);
   daoShmShm2Img(shm_path.S2M, S2M_shm);
   daoShmShm2Img(shm_path.slopes_3, slopes_3_shm);
 
@@ -213,49 +214,36 @@ int real_time_loop(){
           float corrected = (float)pixels_shm->array.UI16[idx] - (float)bias_image_shm->array.UI16[idx];
           float masked = corrected * (float)mask_shm->array.UI16[idx];
           pixels_masked_shm->array.F[idx] = masked;
-          // printf("tip = %d\n\n", pixels_shm->array.UI16[idx]);
-          //norm_flux += (float)masked;
+          norm_flux += (float)masked;
         }
       }
       daoShmImagePart2ShmFinalize(pixels_masked_shm);
-      //norm_flux = fabsf(norm_flux);
+      norm_flux = fabsf(norm_flux);
       flux_shm->array.F[0] = norm_flux;
       daoShmImagePart2ShmFinalize(flux_shm);
-      
-      // Pass 2: fill slopes directly
+
+      // Pass 2: fill the WFS signal vector with flux-normalized raw
+      // intensities -- no reference subtraction, no SH-style slope
+      // computation. This is the pyramid "intensity" signal, not a slope.
       uint32_t idx_slopes = 0;
       for (uint32_t i = 0; i < n_pix; i++) {
         for (uint32_t j = 0; j < n_pix; j++) {
           uint32_t idx = i * n_pix + j;
           if (mask_shm->array.UI16[idx] > 0) {
-            float normalized = pixels_masked_shm->array.F[idx]; // / norm_flux;
-            float slope_val = normalized - ref_img_norm_shm->array.F[idx];
+            float normalized = pixels_masked_shm->array.F[idx] / norm_flux;
 
             if (idx_slopes < n_slopes) {
-              // slopes[idx_slopes++] = slope_val;
-              slopes_3_shm->array.F[idx_slopes++] = slope_val;
+              slopes_3_shm->array.F[idx_slopes++] = normalized;
             }
           }
         }
       }
-      // // start_compute = get_time_seconds();
-      // // Matrix-vector multiply: computed_modes = RM_S2KL * slopes
-      // for (uint32_t i = 0; i < n_modes; i++) {
-      //   modes_shm->array.F[i] = 0.0f;
-      //   for (uint32_t j = 0; j < n_slopes; j++) {
-      //     modes_shm->array.F[i] += S2M_shm->array.F[i * n_slopes + j] * slopes[j];
-      //   }
-      // }
-      // Compute
-      // CHECK_CUDA(cudaMemcpy(d_slopes, slopes, n_slopes * sizeof(float), cudaMemcpyHostToDevice));
+
       CHECK_CUDA(cudaMemcpy(d_slopes, slopes_3_shm->array.F, n_slopes * sizeof(float), cudaMemcpyHostToDevice));
       compute_modes_with_cublas(handle, d_S2M, d_slopes, d_modes, n_modes, n_slopes);
 
       // Copy result back
       CHECK_CUDA(cudaMemcpy(modes_shm->array.F, d_modes, n_modes * sizeof(float), cudaMemcpyDeviceToHost));
-      // for (uint32_t k = 0; k < n_modes; k++){
-      //   modes_shm->array.F[k] = modes_shm->array.F[k]*0.5;
-      // }
       daoShmImagePart2ShmFinalize(modes_shm);
       daoShmImagePart2ShmFinalize(slopes_3_shm);
       #if TIME_VERBOSE
@@ -315,7 +303,6 @@ int real_time_loop(){
   free(modes_shm);
   free(mask_shm);
   free(bias_image_shm);
-  free(ref_img_norm_shm);
   free(S2M_shm);
   free(slopes_3_shm);
   cublasDestroy(handle);
@@ -330,9 +317,7 @@ int main(void) {
   struct sched_param schedpar;
 
   schedpar.sched_priority = RT_priority;
-  // r = seteuid(euid_called); //This goes up to maximum privileges
-  sched_setscheduler(0, SCHED_FIFO, &schedpar); //other option is SCHED_RR, might be faster
-  // r = seteuid(euid_real);//Go back to normal privileges
+  sched_setscheduler(0, SCHED_FIFO, &schedpar);
   load_shm_path();
   load_config();
   real_time_loop();

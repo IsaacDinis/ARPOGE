@@ -30,7 +30,7 @@ update_rate = 1 #[s]
 
 [calibration]
 wait_time = 0.05 #[s]
-amp = 0.5
+amp = 0.01
 threshold = 0.9
 
 [hrtc]
